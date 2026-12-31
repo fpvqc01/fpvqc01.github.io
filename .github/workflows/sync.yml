@@ -1,0 +1,84 @@
+name: Synchroniser la vue invitée
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/sync.py
+      - .github/workflows/sync.yml
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: sync-guest-view
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Copier la vue invitée publique
+        run: python3 scripts/sync.py invite
+      - name: Vérifier le JavaScript
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          with open("invite/.github/mirrored-files.json") as f:
+              files = json.load(f)
+          for name in files:
+              if name.endswith((".js", ".mjs")):
+                  subprocess.run(["node", "--check", str(Path("invite") / name)], check=True)
+          PY
+      - name: Enregistrer les changements
+        id: commit
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Aucun changement."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Mettre à jour la vue invitée"
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Publier les changements sur GitHub Pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANGED: ${{ steps.commit.outputs.changed }}
+        run: |
+          pending=false
+          if curl -fsS -o /tmp/published-index.html "https://fpvqc01.github.io/invite/?sync=$GITHUB_RUN_ID"; then
+            if ! cmp -s /tmp/published-index.html invite/index.html; then pending=true; fi
+          fi
+          if [ "$CHANGED" = "true" ] || [ "$pending" = "true" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            api="https://api.github.com/repos/$GITHUB_REPOSITORY/pages"
+            status=$(curl -sS -o /tmp/pages.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api")
+            if [ "$status" = "404" ]; then
+              echo "::warning::GitHub Pages n'est pas encore activé."
+              exit 0
+            fi
+            # Les commits avec GITHUB_TOKEN ne lancent pas le build : demander explicitement la publication.
+            for attempt in 1 2 3 4 5 6; do
+              code=$(curl -sS -o /tmp/build.json -w '%{http_code}' -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/builds")
+              echo "Demande de publication : HTTP $code"
+              cat /tmp/build.json
+              echo
+              if [ "$code" = "201" ] || [ "$code" = "202" ]; then exit 0; fi
+              if [ "$code" != "409" ] && [ "$code" != "429" ]; then exit 1; fi
+              sleep 10
+            done
+            exit 1
+          else
+            echo "Aucune nouvelle publication nécessaire."
+          fi
