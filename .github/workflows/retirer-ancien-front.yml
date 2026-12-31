@@ -1,0 +1,51 @@
+name: Retirer l'ancien front
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/retirer-ancien-front.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-guest-view
+  cancel-in-progress: false
+
+jobs:
+  retirer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Retirer les fichiers devenus inutiles
+        run: |
+          git rm -f --ignore-unmatch -- \
+            .github/workflows/sync.yml \
+            invite/.github/mirrored-files.json \
+            invite/apercu-gp.png \
+            invite/app.20261231h1.js \
+            invite/apple-touch-icon.png \
+            invite/favicon.ico \
+            invite/fonts/ibm-plex-mono-400.20261231gp.woff2 \
+            invite/fonts/ibm-plex-mono-500.20261231gp.woff2 \
+            invite/fonts/ibm-plex-mono-600.20261231gp.woff2 \
+            invite/fonts/ibm-plex-sans-400.20261231gp.woff2 \
+            invite/fonts/ibm-plex-sans-500.20261231gp.woff2 \
+            invite/fonts/ibm-plex-sans-600.20261231gp.woff2 \
+            invite/fonts/ibm-plex-sans-700.20261231gp.woff2 \
+            invite/icon-192.png \
+            invite/icon-512.png \
+            invite/logo-gp.20261231gp.png \
+            invite/manifest.webmanifest \
+            invite/og.jpg \
+            invite/style.20261231h1.css \
+            scripts/sync.py \
+            .github/workflows/retirer-ancien-front.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Retirer l'ancien front et sa synchronisation"
+          git push origin HEAD:main
