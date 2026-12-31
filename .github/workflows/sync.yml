@@ -1,13 +1,6 @@
 name: Synchroniser la vue invitée
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - scripts/sync.py
-      - .github/workflows/sync.yml
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -40,6 +33,7 @@ jobs:
                   subprocess.run(["node", "--check", str(Path("invite") / name)], check=True)
           PY
       - name: Enregistrer les changements
+        if: success()
         id: commit
         run: |
           git add -A

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Copie la vue invitée publique et l'adapte à GitHub Pages."""
 import json, posixpath, re, sys, time
+from html.parser import HTMLParser
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -17,21 +18,31 @@ REF = re.compile(
     EXT + r"""(?:\?[^"'()\s<>#]*)?(?:\#[^"'()\s<>]*)?)(?P<end>["')])""", re.I)
 BRAND = re.compile("grok", re.I)
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("Redirection HTTP " + str(code) + " vers " + newurl + " ; synchronisation arrêtée.")
+
+OPENER = urllib.request.build_opener(NoRedirect())
+
 def download(path):
     url = SOURCE + "/" + urllib.parse.quote(path, safe="/%")
     last = None
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "GhostPhoenixMirror/1.0", "Cache-Control": "no-cache"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                final = urllib.parse.urlsplit(r.geturl())
-                if final.scheme != "https" or final.netloc != HOST:
-                    raise RuntimeError("Redirection inattendue")
+            with OPENER.open(req, timeout=30) as r:
+                code = r.getcode()
+                if 300 <= code < 400 or r.geturl() != url or r.headers.get("Refresh"):
+                    raise RuntimeError("Redirection inattendue ; synchronisation arrêtée : " + url)
+                if code != 200:
+                    raise RuntimeError("Réponse HTTP inattendue " + str(code) + " : " + url)
                 data = r.read(20 * 1024 * 1024 + 1)
                 if len(data) > 20 * 1024 * 1024:
                     raise RuntimeError("Fichier trop volumineux : " + path)
                 return data, r.headers.get_content_type()
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                raise RuntimeError("Redirection HTTP " + str(e.code) + " ; synchronisation arrêtée : " + url) from e
             if e.code in (401, 403, 404, 410):
                 raise
             last = e
@@ -40,6 +51,72 @@ def download(path):
         if attempt < 2:
             time.sleep(2 ** attempt)
     raise RuntimeError("Téléchargement impossible : " + path) from last
+
+class FrontParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+        self.title = ""
+        self.in_title = False
+        self.scripts = []
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        self.tags.append((tag.lower(), a))
+        if tag.lower() == "title":
+            self.in_title = True
+        if tag.lower() == "script":
+            self.in_script = True
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "title":
+            self.in_title = False
+        if tag.lower() == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        if self.in_script:
+            self.scripts.append(data)
+
+def validate_front(data, ct):
+    if ct != "text/html":
+        raise RuntimeError("La page source n'est pas du HTML ; synchronisation arrêtée.")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise RuntimeError("Encodage inattendu ; synchronisation arrêtée.") from e
+    parser = FrontParser()
+    parser.feed(text)
+    tags = parser.tags
+    if any(t == "meta" and a.get("http-equiv", "").strip().lower() == "refresh" for t, a in tags):
+        raise RuntimeError("Redirection HTML détectée ; synchronisation arrêtée.")
+    inline = "\n".join(parser.scripts)
+    if re.search(r"""(?:\b(?:window|document|top|self)\s*\.\s*location\s*(?:\.\s*(?:href|pathname))?\s*=(?!=)|\blocation\s*(?:\.\s*(?:replace|assign)\s*\(|\.\s*href\s*=)|(?:^|[;\s{}])location\s*=(?!=))""", inline):
+        raise RuntimeError("Redirection JavaScript détectée ; synchronisation arrêtée.")
+    ids = {a.get("id") for _, a in tags}
+    views = {a.get("data-vue") for _, a in tags}
+    scripts = [a["src"] for t, a in tags if t == "script" and a.get("src")]
+    styles = [a["href"] for t, a in tags if t == "link" and "stylesheet" in a.get("rel", "").lower().split() and a.get("href")]
+    manifests = [a["href"] for t, a in tags if t == "link" and "manifest" in a.get("rel", "").lower().split() and a.get("href")]
+    if (parser.title.strip() != "Ghost Phoenix Trading App"
+            or not {"nav", "messages", "contenu"}.issubset(ids)
+            or not {"tableau", "testeur", "crypto"}.issubset(views)
+            or not any(t == "html" for t, _ in tags)
+            or "</html>" not in text.lower()
+            or not scripts or not styles or not manifests):
+        raise RuntimeError("Le front invité attendu est absent ; synchronisation arrêtée.")
+    refs = {}
+    for kind, values in (("scripts", scripts), ("styles", styles), ("manifests", manifests)):
+        refs[kind] = []
+        for v in values:
+            p = resolve(v, "index.html")
+            if not p:
+                raise RuntimeError("Ressource du front inattendue ; synchronisation arrêtée : " + v)
+            refs[kind].append(p)
+    return refs
 
 def resolve(ref, current):
     ref = ref.replace("&amp;", "&")
@@ -210,8 +287,7 @@ def meta(tag):
 
 def build():
     index, ct = download("")
-    if ct != "text/html" or b"<html" not in index.lower():
-        raise RuntimeError("La page source n'est pas du HTML valide.")
+    required = validate_front(index, ct)
     files = {"index.html": index}
     queue = []
     seen = {"index.html"}
@@ -243,12 +319,28 @@ def build():
             continue
         if posixpath.splitext(p)[1].lower() != ".html" and ct == "text/html":
             raise RuntimeError("Ressource invalide : " + p)
+        if posixpath.splitext(p)[1].lower() == ".html":
+            validate_front(data, ct)
         files[p] = data
         discover(p)
 
     again, _ = download("")
     if again != index:
         raise RuntimeError("La page source a changé pendant la copie ; nouvel essai au prochain passage.")
+    required_paths = [p for values in required.values() for p in values]
+    if any(p not in files or not files[p] for p in required_paths):
+        raise RuntimeError("Ressource essentielle du front absente ; synchronisation arrêtée.")
+    js_text = "\n".join(files[p].decode("utf-8-sig") for p in required["scripts"])
+    if not re.search(r"""["'`](?:https://""" + re.escape(HOST) + r""")?/api/donnees""", js_text):
+        raise RuntimeError("L'appel aux données invitées est absent ; synchronisation arrêtée.")
+    try:
+        for p in required["manifests"]:
+            manifest = json.loads(files[p].decode("utf-8-sig"))
+            if not isinstance(manifest, dict) or manifest.get("name") != "Ghost Phoenix Trading App":
+                raise ValueError("nom inattendu")
+    except (ValueError, UnicodeDecodeError) as e:
+        raise RuntimeError("Manifeste inattendu ; synchronisation arrêtée.") from e
+
     output = {}
     for p, data in files.items():
         ext = posixpath.splitext(p)[1].lower()
@@ -291,4 +383,9 @@ def save(root, output):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "invite"
-    save(root, build())
+    try:
+        result = build()
+    except (RuntimeError, urllib.error.URLError, UnicodeDecodeError) as e:
+        print("Synchronisation arrêtée, aucun fichier modifié : " + str(e), file=sys.stderr)
+        sys.exit(1)
+    save(root, result)
