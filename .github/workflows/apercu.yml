@@ -1,0 +1,53 @@
+name: Installer l'image d'aperçu
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/apercu-gp.png.b64
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: sync-guest-view
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Installer le PNG
+        run: |
+          base64 --decode .github/apercu-gp.png.b64 > invite/apercu-gp.png
+          python3 - <<'PY'
+          import hashlib, struct
+          from pathlib import Path
+          data = Path("invite/apercu-gp.png").read_bytes()
+          assert data[:4] == bytes([137, 80, 78, 71])
+          assert struct.unpack(">II", data[16:24]) == (1200, 630)
+          assert hashlib.sha256(data).hexdigest() == "abbc322e900c091157a7515c9d824cce471dea0afe1a9c55f06b1acc589d778e"
+          PY
+          git rm .github/apercu-gp.png.b64 .github/workflows/apercu.yml
+          git add invite/apercu-gp.png
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Ajouter l'image d'aperçu Ghost Phoenix"
+          git push origin HEAD:main
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            code=$(curl -sS -o /tmp/build.json -w '%{http_code}' -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/pages/builds")
+            cat /tmp/build.json
+            echo
+            if [ "$code" = "201" ] || [ "$code" = "202" ]; then exit 0; fi
+            sleep 10
+          done
+          exit 1

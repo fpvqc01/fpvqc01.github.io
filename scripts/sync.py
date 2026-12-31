@@ -285,6 +285,51 @@ def meta(tag):
         return ""
     return tag[:content.start(2)] + new + tag[content.end(2):]
 
+def social_tags():
+    import html
+    image = PUBLIC + "apercu-gp.png"
+    description = "Suivi en direct des robots de trading, en lecture seule."
+    props = [
+        ("og:title", "Ghost Phoenix Trading App"),
+        ("og:site_name", "Ghost Phoenix Trading App"),
+        ("og:description", description),
+        ("og:type", "website"),
+        ("og:url", PUBLIC),
+        ("og:image", image),
+        ("og:image:type", "image/png"),
+        ("og:image:width", "1200"),
+        ("og:image:height", "630"),
+        ("og:image:alt", "Logo GP et nom Ghost Phoenix Trading App"),
+    ]
+    twitter = [
+        ("twitter:card", "summary_large_image"),
+        ("twitter:title", "Ghost Phoenix Trading App"),
+        ("twitter:description", description),
+        ("twitter:image", image),
+        ("twitter:image:alt", "Logo GP et nom Ghost Phoenix Trading App"),
+    ]
+    lines = ["<title>Ghost Phoenix Trading App</title>"]
+    lines += ['<meta property="' + k + '" content="' + html.escape(v, quote=True) + '">' for k, v in props]
+    lines += ['<meta name="' + k + '" content="' + html.escape(v, quote=True) + '">' for k, v in twitter]
+    return "\n".join(lines)
+
+def preserve_social(text):
+    # Ces métadonnées de partage restent celles de la copie publiée sur GitHub Pages.
+    def remove(m):
+        parser = FrontParser()
+        parser.feed(m.group(0))
+        for tag, attrs in parser.tags:
+            keys = [attrs.get("property", "").lower(), attrs.get("name", "").lower()]
+            if tag == "meta" and any(k.startswith(("og:", "twitter:")) for k in keys):
+                return ""
+        return m.group(0)
+    text = re.sub(r"<meta\b[^>]*>[ \t]*\n?", remove, text, flags=re.I)
+    text = re.sub(r"<title\b[^>]*>.*?</title>[ \t]*\n?", "", text, flags=re.I | re.S)
+    text, count = re.subn(r"</head\s*>", lambda m: social_tags() + "\n</head>", text, count=1, flags=re.I)
+    if count != 1:
+        raise RuntimeError("En-tête HTML absent ; synchronisation arrêtée.")
+    return text
+
 def build():
     index, ct = download("")
     required = validate_front(index, ct)
@@ -360,6 +405,12 @@ def build():
         output[p] = result.encode("utf-8")
     if not any(p.endswith(".webmanifest") for p in output):
         raise RuntimeError("Manifeste introuvable.")
+    for p in list(output):
+        if p.endswith(".html"):
+            output[p] = preserve_social(output[p].decode("utf-8")).encode("utf-8")
+    # L'image d'aperçu est indépendante du site source et n'est jamais supprimée par la synchro.
+    if "apercu-gp.png" in output:
+        raise RuntimeError("Conflit avec l'image d'aperçu ; synchronisation arrêtée.")
     return output
 
 def save(root, output):
